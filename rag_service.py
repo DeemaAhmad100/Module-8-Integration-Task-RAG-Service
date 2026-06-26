@@ -100,9 +100,7 @@ _model = AutoModelForSeq2SeqLM.from_pretrained(GENERATOR_MODEL)
 _embedder = SentenceTransformer(EMBEDDER_MODEL)
 
 # Weaviate client is created lazily so importing this module does not crash
-# when the Weaviate container is not yet running (mirrors the drill's
-# weaviate_ready contract — connection failures surface at call time, not
-# import time).
+# when the Weaviate container is not yet running.
 _client: weaviate.Client | None = None
 
 
@@ -133,99 +131,236 @@ def _whole_word_match(keyword: str, answer: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Functions to implement
+# Functions — implemented
 # ---------------------------------------------------------------------------
 
 def retrieve(query: str, k: int = 5) -> List[dict]:
     """Retrieve top-k contexts using hybrid_search with alpha=0.5.
 
-    Return a list of dicts with at least: doc_id, title, answer_text.
-
-    Use hybrid_search (provided in index_helpers.py) to get the top-k doc_ids,
-    then resolve each doc_id back to its full record (title + answer_text)
-    using the Weaviate client. The generator needs the answer content; the
-    question portion is not used in the prompt context.
+    Steps:
+    1. Call hybrid_search to get an ordered list of doc_ids.
+    2. For each doc_id, fetch the full record (title + answer_text) from Weaviate.
+    3. Return a list of dicts with keys: doc_id, title, answer_text.
     """
-    # TODO: call hybrid_search(_get_client(), query, k, _embedder, alpha=0.5) -> list[doc_id]
-    # TODO: resolve each doc_id to {"doc_id", "title", "answer_text"}
-    raise NotImplementedError("retrieve is not yet implemented")
+    client = _get_client()
+
+    # Step 1: get ranked doc_ids from hybrid retriever
+    doc_ids = hybrid_search(client, query, k, _embedder, alpha=0.5)
+
+    # Step 2: resolve each doc_id to its full Weaviate record
+    results = []
+    for doc_id in doc_ids:
+        # Query Weaviate for the specific document by its doc_id field
+        response = (
+            client.query
+            .get(CLASS_NAME, ["doc_id", "title", "answer_text"])
+            .with_where({
+                "path": ["doc_id"],
+                "operator": "Equal",
+                "valueText": doc_id,
+            })
+            .with_limit(1)
+            .do()
+        )
+        items = (
+            response.get("data", {})
+            .get("Get", {})
+            .get(CLASS_NAME, []) or []
+        )
+        if items:
+            item = items[0]
+            results.append({
+                "doc_id":      item["doc_id"],
+                "title":       item["title"],
+                "answer_text": item["answer_text"],
+            })
+
+    return results
 
 
 def build_prompt(query: str, contexts: List[dict]) -> str:
-    """Build the canonical prompt (see module docstring for the EXACT template).
+    """Build the canonical prompt (exact template — autograder checks byte-for-byte).
 
-    Each context's answer_text MUST be truncated to its first 80 whitespace-
-    split tokens before insertion. Title and "[i]:" markers are kept.
-
-    The autograder checks the template byte-for-byte; deviations fail
-    test_build_prompt_matches_required_template.
+    Each context's answer_text is truncated to its first 80 whitespace-split
+    tokens before insertion.
     """
-    # TODO: truncate each contexts[i]["answer_text"] to 80 whitespace tokens
-    # TODO: assemble the exact template (see module docstring)
-    raise NotImplementedError("build_prompt is not yet implemented")
+    # Build each numbered context line
+    context_lines = []
+    for i, ctx in enumerate(contexts, start=1):
+        # Truncate answer_text to first 80 whitespace-split tokens
+        tokens = ctx["answer_text"].split()
+        truncated = " ".join(tokens[:80])
+        context_lines.append(f"[{i}] {ctx['title']}: {truncated}")
+
+    context_block = "\n".join(context_lines)
+
+    # Assemble the exact template (byte-for-byte as specified in the docstring)
+    prompt = (
+        'Answer the question using only the context. '
+        'If the context does not contain the answer, say "I don\'t know."\n'
+        "\n"
+        "Context:\n"
+        f"{context_block}\n"
+        "\n"
+        f"Question: {query}\n"
+        "Answer:"
+    )
+    return prompt
 
 
 def generate(prompt: str) -> str:
-    """Call flan-t5-base with greedy decoding.
-
-    inputs = _tokenizer(prompt, return_tensors="pt", truncation=True, max_length=512)
-    outputs = _model.generate(**inputs, max_new_tokens=128, num_beams=1)
+    """Call flan-t5-base with greedy decoding and return the decoded answer."""
+    inputs = _tokenizer(
+        prompt,
+        return_tensors="pt",
+        truncation=True,
+        max_length=512,
+    )
+    outputs = _model.generate(
+        **inputs,
+        max_new_tokens=128,
+        num_beams=1,        # greedy decoding
+    )
     return _tokenizer.decode(outputs[0], skip_special_tokens=True)
-    """
-    # TODO: tokenize, generate (greedy: num_beams=1, max_new_tokens=128), decode
-    raise NotImplementedError("generate is not yet implemented")
 
 
 def rag_pipeline(query: str, k: int = 5) -> dict:
     """Compose retrieve -> build_prompt -> generate.
 
-    Return: {"query", "answer", "contexts", "prompt"}.
+    Returns a dict with four keys:
+      query, answer, contexts, prompt
     """
-    # TODO: contexts = retrieve(...); prompt = build_prompt(...); answer = generate(...)
-    # TODO: return the four-key dict
-    raise NotImplementedError("rag_pipeline is not yet implemented")
+    contexts = retrieve(query, k)
+    prompt   = build_prompt(query, contexts)
+    answer   = generate(prompt)
+
+    return {
+        "query":    query,
+        "answer":   answer,
+        "contexts": contexts,
+        "prompt":   prompt,
+    }
 
 
 def groundedness_score(answer: str, contexts: List[dict]) -> float:
-    """Content-word overlap between answer and concatenated contexts[*].answer_text.
+    """Content-word overlap: |answer_tokens ∩ context_tokens| / |answer_tokens|.
 
-    - Lowercase both sides.
-    - Tokenize on whitespace + punctuation (use _tokenize_for_groundedness).
-    - Remove stopwords (done by _tokenize_for_groundedness).
-    - |answer ∩ context| / |answer|.
-    - Empty answer -> 0.0.
+    - Tokenize with _tokenize_for_groundedness (lowercases + removes stopwords).
+    - Empty answer → 0.0.
     """
-    # TODO: handle empty-answer edge case
-    # TODO: tokenize answer and concatenated contexts using _tokenize_for_groundedness
-    # TODO: return |answer ∩ context| / |answer|
-    raise NotImplementedError("groundedness_score is not yet implemented")
+    # Edge case: empty answer
+    if not answer.strip():
+        return 0.0
+
+    answer_tokens = _tokenize_for_groundedness(answer)
+
+    # Empty token set after stopword removal → 0.0
+    if not answer_tokens:
+        return 0.0
+
+    # Concatenate all context answer_texts
+    all_context_text = " ".join(ctx["answer_text"] for ctx in contexts)
+    context_tokens = _tokenize_for_groundedness(all_context_text)
+
+    overlap = answer_tokens & context_tokens
+    return len(overlap) / len(answer_tokens)
 
 
 def evaluate_rag(eval_path: str) -> dict:
-    """Run the pipeline over the 30-pair eval set and produce the five-key dict.
+    """Run the pipeline on all 30 eval rows and compute the five metrics.
 
-    Each eval row in `data/rag_eval.jsonl` is a dict with keys:
-      - "question": str (the user query — not "query")
-      - "expected_answer_keywords": list[str]
-      - "supporting_doc_id": str
-      - "difficulty": one of "single_fact" | "single_doc_synthesis" | "borderline"
+    Partitions:
+      answerable: difficulty in {"single_fact", "single_doc_synthesis"} — 25 rows
+      borderline: difficulty == "borderline" — 5 rows
 
-    Iterate eval pairs; partition rows by `difficulty`:
-      answerable (single_fact / single_doc_synthesis) -> 25 rows
-      borderline (difficulty == "borderline") -> 5 rows
-
-    Compute:
-      answer_keyword_recall_main   (answerable only; whole-word case-insensitive)
-      mean_groundedness_main       (answerable only)
-      borderline_abstain_rate      (borderline only; ABSTAIN_PHRASES OR short+low-grd)
-      mean_groundedness_borderline (borderline only)
-      per_question                 (one diagnostic dict per row)
-
-    Return all five keys. The metric split is enforced by the autograder
-    (test_evaluate_rag_keys); folding all 30 rows into one recall metric
-    penalises correct abstention and is wrong here by design.
+    Returns dict with keys:
+      answer_keyword_recall_main   (float)
+      mean_groundedness_main       (float)
+      borderline_abstain_rate      (float)
+      mean_groundedness_borderline (float)
+      per_question                 (list of per-row diagnostic dicts)
     """
-    # TODO: load eval rows; partition by difficulty
-    # TODO: run rag_pipeline on each row; compute per-row metrics
-    # TODO: assemble the 5-key dict (4 aggregates + per_question list)
-    raise NotImplementedError("evaluate_rag is not yet implemented")
+    # Load all eval rows
+    rows = []
+    with open(eval_path) as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+
+    answerable_recalls      = []
+    answerable_groundedness = []
+    borderline_abstains     = []
+    borderline_groundedness = []
+    per_question            = []
+
+    for row in rows:
+        question   = row["question"]
+        keywords   = row["expected_answer_keywords"]
+        difficulty = row["difficulty"]
+
+        # Run the full RAG pipeline
+        result  = rag_pipeline(question)
+        answer  = result["answer"]
+        contexts = result["contexts"]
+
+        # Groundedness for this row
+        grd = groundedness_score(answer, contexts)
+
+        if difficulty in {"single_fact", "single_doc_synthesis"}:
+            # ── Answerable rows ──────────────────────────────────────────
+            if keywords:
+                matched = sum(1 for kw in keywords if _whole_word_match(kw, answer))
+                recall  = matched / len(keywords)
+            else:
+                recall = 0.0
+
+            answerable_recalls.append(recall)
+            answerable_groundedness.append(grd)
+
+            per_question.append({
+                "question":   question,
+                "difficulty": difficulty,
+                "answer":     answer,
+                "keyword_recall": recall,
+                "groundedness":   grd,
+            })
+
+        elif difficulty == "borderline":
+            # ── Borderline rows — correct behaviour is to abstain ─────────
+            answer_lower = answer.lower().strip()
+
+            # Abstain condition (a): answer contains a known abstain phrase
+            abstained_by_phrase = any(
+                phrase in answer_lower for phrase in ABSTAIN_PHRASES
+            )
+
+            # Abstain condition (b): very short answer AND low groundedness
+            abstained_by_length = (
+                len(answer.strip()) <= 20 and grd <= 0.2
+            )
+
+            abstained = abstained_by_phrase or abstained_by_length
+
+            borderline_abstains.append(1.0 if abstained else 0.0)
+            borderline_groundedness.append(grd)
+
+            per_question.append({
+                "question":   question,
+                "difficulty": difficulty,
+                "answer":     answer,
+                "abstained":  abstained,
+                "groundedness": grd,
+            })
+
+    # ── Aggregate metrics ────────────────────────────────────────────────
+    def _mean(lst):
+        return sum(lst) / len(lst) if lst else 0.0
+
+    return {
+        "answer_keyword_recall_main":   _mean(answerable_recalls),
+        "mean_groundedness_main":       _mean(answerable_groundedness),
+        "borderline_abstain_rate":      _mean(borderline_abstains),
+        "mean_groundedness_borderline": _mean(borderline_groundedness),
+        "per_question":                 per_question,
+    }
