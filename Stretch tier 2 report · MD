@@ -1,0 +1,69 @@
+# Tier 2 Report — Citation-Style Output
+
+## 1. Implementation
+
+The `rag_pipeline_with_citations()` function modifies the prompt instruction to
+ask the model to cite sources using numbered brackets like `[2]` after each fact.
+The context block format is identical to the canonical prompt — five numbered
+entries `[1]` through `[5]` — so the model already sees the citation indices in
+the context block and only needs to reproduce them in its answer.
+
+Three helper functions were added:
+
+- **`build_prompt_with_citations(query, contexts)`** — builds the citation-aware
+  prompt with an instruction like: *"After each fact you state, cite the source
+  using its number in square brackets."*
+- **`parse_citations(answer)`** — extracts all `[N]` patterns from the answer
+  using a regex, returns a list of ints.
+- **`citation_validity(answer, contexts)`** — computes the fraction of cited
+  indices that are valid (1 ≤ i ≤ len(contexts)). Returns 0.0 if no citations
+  are found.
+
+---
+
+## 2. Results (over 30 eval rows)
+
+| Metric | Value |
+|---|---|
+| `mean_citation_validity` | **0.067** |
+| `citation_rate` | **0.067** |
+
+**Example row with a citation:**
+```json
+{
+  "row_index": 7,
+  "difficulty": "single_fact",
+  "question": "Which version of Flashtool is recommended in this corpus for flashing Sony Ericsson Xperia devices?",
+  "answer": "[3]",
+  "citations": [3],
+  "citation_validity": 1.0
+}
+```
+
+---
+
+## 3. Analysis
+
+The `citation_rate` of 0.067 means only 2 of the 30 rows produced any citation
+at all. This is a direct consequence of the same over-abstention behavior observed
+in the base pipeline: `flan-t5-base` responds with "I don't know." on the vast
+majority of rows, producing no citation tokens.
+
+The one row that did produce a citation (`[3]`) had a `citation_validity` of 1.0 —
+the cited index (3) is a valid context index between 1 and 5. However, the answer
+`"[3]"` alone (with no surrounding text) is not a useful citation-style response;
+the model reproduced the citation marker without generating any factual content
+around it. This reveals a second limitation: even when `flan-t5-base` does not
+abstain, it may emit a bare citation index rather than a full sentence with an
+inline citation.
+
+The `mean_citation_validity` of 0.067 averaged across all 30 rows (most of which
+have 0 citations and therefore 0.0 validity) reflects the rarity of citation
+generation rather than the quality of citations when they do appear. When citations
+are present, they are valid (1.0) — but they appear too infrequently to be
+meaningful at the pipeline level.
+
+**Conclusion:** Citation-style output is beyond the reliable capability of
+`flan-t5-base` under greedy decoding. A larger instruction-tuned model (e.g.,
+flan-t5-xl or a GPT-family model) would be needed to consistently follow the
+citation instruction while also generating substantive factual answers.

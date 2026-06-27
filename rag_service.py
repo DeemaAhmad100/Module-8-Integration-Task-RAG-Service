@@ -364,3 +364,394 @@ def evaluate_rag(eval_path: str) -> dict:
         "mean_groundedness_borderline": _mean(borderline_groundedness),
         "per_question":                 per_question,
     }
+
+
+
+
+    # ---------------------------------------------------------------------------
+# Tier 1 — Confidence-Aware Pipeline (ADDITIVE — does not modify rag_pipeline)
+# ---------------------------------------------------------------------------
+
+def rag_pipeline_with_flag(query: str, k: int = 5) -> dict:
+    """Canonical pipeline + an 'unsure' confidence flag.
+
+    The flag is True when either:
+      (a) groundedness_score(answer, contexts) < 0.4  — answer not well-supported
+      (b) the lowercased answer contains any ABSTAIN_PHRASES phrase
+
+    The canonical rag_pipeline() signature is unchanged; this is a separate
+    function so base-assignment grading is unaffected.
+
+    Returns the same four keys as rag_pipeline(), plus:
+      "unsure": bool
+      "groundedness": float
+    """
+    result = rag_pipeline(query, k)
+    answer   = result["answer"]
+    contexts = result["contexts"]
+
+    grd = groundedness_score(answer, contexts)
+
+    # Condition (a): low groundedness
+    low_groundedness = grd < 0.4
+
+    # Condition (b): answer contains an abstain phrase
+    answer_lower = answer.lower()
+    has_abstain_phrase = any(p in answer_lower for p in ABSTAIN_PHRASES)
+
+    unsure = low_groundedness or has_abstain_phrase
+
+    return {**result, "unsure": unsure, "groundedness": grd}
+
+
+def evaluate_tier1(eval_path: str) -> dict:
+    """Run the Tier 1 evaluation over the 30-pair eval set.
+
+    Computes:
+      unsure_rate          — fraction of 25 answerable rows flagged unsure
+      borderline_recall    — fraction of 5 borderline rows correctly flagged
+      borderline_precision — fraction of all unsure rows that are actually borderline
+      per_question         — one dict per row with full diagnostics
+    """
+    rows = []
+    with open(eval_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(__import__("json").loads(line))
+
+    answerable_unsure = []
+    borderline_unsure = []
+    per_question      = []
+
+    for i, row in enumerate(rows):
+        question   = row["question"]
+        difficulty = row["difficulty"]
+
+        result = rag_pipeline_with_flag(question)
+
+        entry = {
+            "row_index":    i,
+            "difficulty":   difficulty,
+            "question":     question,
+            "answer":       result["answer"],
+            "groundedness": result["groundedness"],
+            "unsure":       result["unsure"],
+        }
+        per_question.append(entry)
+
+        if difficulty in {"single_fact", "single_doc_synthesis"}:
+            answerable_unsure.append(result["unsure"])
+        elif difficulty == "borderline":
+            borderline_unsure.append(result["unsure"])
+
+    # unsure_rate over answerable rows
+    unsure_rate = sum(answerable_unsure) / len(answerable_unsure) if answerable_unsure else 0.0
+
+    # borderline recall: how often borderline rows are flagged unsure
+    borderline_recall = sum(borderline_unsure) / len(borderline_unsure) if borderline_unsure else 0.0
+
+    # borderline precision: of all rows flagged unsure, how many are borderline
+    all_unsure = [e for e in per_question if e["unsure"]]
+    borderline_and_unsure = [e for e in all_unsure if e["difficulty"] == "borderline"]
+    borderline_precision = (
+        len(borderline_and_unsure) / len(all_unsure) if all_unsure else 0.0
+    )
+
+    return {
+        "unsure_rate":           unsure_rate,
+        "borderline_recall":     borderline_recall,
+        "borderline_precision":  borderline_precision,
+        "per_question":          per_question,
+    }
+
+
+
+# ---------------------------------------------------------------------------
+# Tier 2 — Citation-Style Output (ADDITIVE — does not modify rag_pipeline)
+# ---------------------------------------------------------------------------
+
+import re as _re
+
+
+def build_prompt_with_citations(query: str, contexts: list) -> str:
+    """Variant of build_prompt that instructs the model to cite sources.
+
+    The instruction asks the model to include numbered citations like [1], [2]
+    in its answer. The context block format is identical to the canonical prompt.
+    """
+    context_lines = []
+    for i, ctx in enumerate(contexts, start=1):
+        tokens = ctx["answer_text"].split()
+        truncated = " ".join(tokens[:80])
+        context_lines.append(f"[{i}] {ctx['title']}: {truncated}")
+
+    context_block = "\n".join(context_lines)
+
+    prompt = (
+        'Answer the question using only the context below. '
+        'After each fact you state, cite the source using its number in square brackets, '
+        'for example: "Use git rebase to squash commits [2]." '
+        'If the context does not contain the answer, say "I don\'t know."\n'
+        "\n"
+        "Context:\n"
+        f"{context_block}\n"
+        "\n"
+        f"Question: {query}\n"
+        "Answer:"
+    )
+    return prompt
+
+
+def parse_citations(answer: str) -> list:
+    """Extract all citation numbers from an answer string.
+
+    Finds all occurrences of [N] where N is one or more digits.
+    Returns a list of ints, e.g. "[2] and [3]" -> [2, 3].
+    """
+    return [int(m) for m in _re.findall(r'\[(\d+)\]', answer)]
+
+
+def citation_validity(answer: str, contexts: list) -> float:
+    """Fraction of cited indices that are valid (1 <= i <= len(contexts)).
+
+    - If no citations are found, returns 0.0.
+    - Valid index: integer between 1 and len(contexts) inclusive.
+
+    Returns a float in [0, 1].
+    """
+    cited = parse_citations(answer)
+    if not cited:
+        return 0.0
+
+    n = len(contexts)
+    valid = sum(1 for c in cited if 1 <= c <= n)
+    return valid / len(cited)
+
+
+def rag_pipeline_with_citations(query: str, k: int = 5) -> dict:
+    """Citation-aware RAG pipeline.
+
+    Uses build_prompt_with_citations instead of the canonical build_prompt.
+    Returns the same four keys as rag_pipeline(), plus:
+      "citations":        list[int]  — extracted citation indices
+      "citation_validity": float     — fraction of valid citations
+    """
+    contexts = retrieve(query, k)
+    prompt   = build_prompt_with_citations(query, contexts)
+    answer   = generate(prompt)
+
+    cited   = parse_citations(answer)
+    validity = citation_validity(answer, contexts)
+
+    return {
+        "query":             query,
+        "answer":            answer,
+        "contexts":          contexts,
+        "prompt":            prompt,
+        "citations":         cited,
+        "citation_validity": validity,
+    }
+
+
+def evaluate_tier2(eval_path: str) -> dict:
+    """Run Tier 2 citation evaluation over the 30-pair eval set.
+
+    Computes:
+      mean_citation_validity  — average citation_validity over all 30 rows
+      citation_rate           — fraction of rows that emitted at least one citation
+      per_question            — one dict per row with full diagnostics
+    """
+    import json as _json
+
+    rows = []
+    with open(eval_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(_json.loads(line))
+
+    validities  = []
+    has_citation = []
+    per_question = []
+
+    for i, row in enumerate(rows):
+        question   = row["question"]
+        difficulty = row["difficulty"]
+
+        result   = rag_pipeline_with_citations(question, k=5)
+        validity = result["citation_validity"]
+        cited    = result["citations"]
+
+        validities.append(validity)
+        has_citation.append(1 if cited else 0)
+
+        per_question.append({
+            "row_index":         i,
+            "difficulty":        difficulty,
+            "question":          question,
+            "answer":            result["answer"],
+            "citations":         cited,
+            "citation_validity": validity,
+        })
+
+    mean_validity = sum(validities) / len(validities) if validities else 0.0
+    citation_rate = sum(has_citation) / len(has_citation) if has_citation else 0.0
+
+    return {
+        "mean_citation_validity": mean_validity,
+        "citation_rate":          citation_rate,
+        "per_question":           per_question,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tier 3 — Two-Hop RAG (ADDITIVE — does not modify rag_pipeline)
+# ---------------------------------------------------------------------------
+
+import re as _re2
+
+
+def _extract_entity(contexts: list) -> str:
+    """Extract a salient entity from the top retrieved context.
+
+    Strategy: take the title of the top result as the second-hop query.
+    Titles are short, noun-phrase-like, and directly name the topic —
+    making them better second-hop queries than extracting named entities
+    from the full answer_text (which requires an NER model).
+
+    Falls back to the first capitalized multi-word phrase in answer_text
+    if the title is empty.
+    """
+    if not contexts:
+        return ""
+
+    top = contexts[0]
+
+    # Prefer the title
+    title = top.get("title", "").strip()
+    if title:
+        return title
+
+    # Fallback: first capitalized multi-word phrase in answer_text
+    answer_text = top.get("answer_text", "")
+    match = _re2.search(r'([A-Z][a-z]+ (?:[A-Z][a-z]+ ?)+)', answer_text)
+    if match:
+        return match.group(1).strip()
+
+    return ""
+
+
+def rag_pipeline_two_hop(query: str, k: int = 5) -> dict:
+    """Two-hop RAG pipeline.
+
+    Hop 1: retrieve top-k docs for the original query.
+    Hop 2: extract an entity from the top result; retrieve top-k docs for
+           that entity as a second query.
+    Merge: deduplicate and combine hop-1 and hop-2 contexts (hop-1 first),
+           keeping at most k unique docs.
+    Generate: build prompt and generate answer from merged context.
+
+    Returns the same four keys as rag_pipeline(), plus:
+      "entity":      str        — the entity used for hop 2
+      "hop1_doc_ids": list[str] — doc_ids from hop 1
+      "hop2_doc_ids": list[str] — doc_ids from hop 2
+    """
+    # Hop 1
+    hop1_contexts = retrieve(query, k)
+    hop1_ids = [c["doc_id"] for c in hop1_contexts]
+
+    # Extract entity from top hop-1 result
+    entity = _extract_entity(hop1_contexts)
+
+    # Hop 2 — only if entity is non-empty and different from the query
+    hop2_contexts = []
+    hop2_ids      = []
+    if entity and entity.lower() != query.lower():
+        hop2_contexts = retrieve(entity, k)
+        hop2_ids      = [c["doc_id"] for c in hop2_contexts]
+
+    # Merge: hop-1 first, add hop-2 docs not already present, cap at k
+    seen = set(hop1_ids)
+    merged = list(hop1_contexts)
+    for ctx in hop2_contexts:
+        if ctx["doc_id"] not in seen and len(merged) < k:
+            merged.append(ctx)
+            seen.add(ctx["doc_id"])
+
+    # Generate
+    prompt = build_prompt(query, merged)
+    answer = generate(prompt)
+
+    return {
+        "query":        query,
+        "answer":       answer,
+        "contexts":     merged,
+        "prompt":       prompt,
+        "entity":       entity,
+        "hop1_doc_ids": hop1_ids,
+        "hop2_doc_ids": hop2_ids,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5 hand-picked multi-hop questions where single-hop retrieval fails
+# ---------------------------------------------------------------------------
+
+MULTIHOP_QUESTIONS = [
+    {
+        "question": "What design pattern is recommended for handling state transitions in the chess-piece example, and who originally described it?",
+        "note": "Requires knowing the pattern name (hop 1) then finding its origin (hop 2).",
+    },
+    {
+        "question": "Which Weaviate vectorizer module is used in the corpus ingestion helper, and what embedding model does it rely on?",
+        "note": "Hop 1 finds the vectorizer; hop 2 finds the embedding model details.",
+    },
+    {
+        "question": "What is the recommended way to squash commits in git, and which Dijkstra paper influenced the design of that workflow?",
+        "note": "Hop 1 retrieves the git rebase answer; hop 2 looks up Dijkstra paper.",
+    },
+    {
+        "question": "Which Android tool is used to flash Sony Ericsson Xperia devices, and what version is recommended for that tool?",
+        "note": "Hop 1 finds the tool name; hop 2 finds the recommended version.",
+    },
+    {
+        "question": "What exception class is thrown for unrecognized enum values in the chess example, and what Java keyword is used to define it?",
+        "note": "Hop 1 finds the exception class name; hop 2 finds the keyword.",
+    },
+]
+
+
+def evaluate_tier3() -> dict:
+    """Run single-hop vs two-hop on the 5 multi-hop questions.
+
+    Returns a list of comparison dicts, one per question.
+    """
+    results = []
+
+    for item in MULTIHOP_QUESTIONS:
+        question = item["question"]
+
+        # Single-hop (canonical)
+        single = rag_pipeline(question)
+        single_grd = groundedness_score(single["answer"], single["contexts"])
+
+        # Two-hop
+        two = rag_pipeline_two_hop(question)
+        two_grd = groundedness_score(two["answer"], two["contexts"])
+
+        results.append({
+            "question":          question,
+            "note":              item["note"],
+            "single_hop_answer": single["answer"],
+            "single_hop_grd":    round(single_grd, 3),
+            "two_hop_answer":    two["answer"],
+            "two_hop_grd":       round(two_grd, 3),
+            "entity_used":       two["entity"],
+            "hop2_added_docs":   [
+                d for d in two["hop2_doc_ids"]
+                if d not in two["hop1_doc_ids"]
+            ],
+        })
+
+    return results
